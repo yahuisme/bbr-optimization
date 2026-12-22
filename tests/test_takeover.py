@@ -76,6 +76,62 @@ backups=("$PWD/etc/duplicate.conf".network-backup.*)
 [[ $(grep -c '^vm.swappiness' "$CONF_FILE") = 1 ]]
 ''')
 
+    def test_timestamp_only_rerun_reuses_targets_and_skips_writes_and_load(self):
+        self.run_shell(r'''
+mkdir etc
+for i in {1..8}; do printf 'keep.this=1\n' > "etc/$i.conf"; done
+date() { printf '%s\n' "$stamp"; }
+stamp=first
+configure_network
+touch -d @1 "$CONF_FILE"
+before=$(stat -c '%i:%y' "$CONF_FILE")
+: > calls
+stamp=second
+awk() {
+    if [[ "$*" = *canonical* ]]; then printf 'scan\n' >> scans; fi
+    command awk "$@"
+}
+mktemp() { printf '%s\n' "$*" >> temps; command mktemp "$@"; }
+eval "$(declare -f config_targets | sed '1s/config_targets/original_targets/')"
+config_targets() { printf '%s\n' "$1" >> parses; original_targets "$@"; }
+configure_network
+[[ $(stat -c '%i:%y' "$CONF_FILE") = "$before" ]]
+grep -Fx '# 生成时间: first' "$CONF_FILE"
+[[ $(wc -l < scans) = 1 && $(wc -l < parses) = 1 && $(grep -c '^-n vm.swappiness$' calls) = 1 ]]
+if grep -E '^-p |^-w ' calls || grep -E 'previous|runtime|network-stage|backup|archive' temps; then exit 80; fi
+''')
+
+    def test_runtime_drift_repairs_without_rewriting_and_rolls_back_failed_load(self):
+        self.run_shell(r'''
+configure_network
+touch -d @1 "$CONF_FILE"
+printf '50\n' > vm.swappiness
+: > calls
+LOADER_RC=7
+if configure_network; then exit 80; else [[ $? = 7 ]]; fi
+[[ $(<vm.swappiness) = 50 && $(stat -c %Y "$CONF_FILE") = 1 ]]
+LOADER_RC=0
+configure_network
+[[ $(<vm.swappiness) = 10 && $(stat -c %Y "$CONF_FILE") = 1 ]]
+[[ $(grep -c '^-p ' calls) = 2 && -z $(compgen -G "$CONF_FILE.bak_*") ]]
+''')
+
+    def test_external_duplicate_on_rerun_is_still_taken_over(self):
+        self.run_shell(r'''
+configure_network
+touch -d @1 "$CONF_FILE"
+printf 'vm.swappiness=10\n' > "$SYSCTL_MAIN"
+LOADER_RC=7
+if configure_network; then exit 80; else [[ $? = 7 ]]; fi
+[[ $(stat -c %Y "$CONF_FILE") = 1 && $(<"$SYSCTL_MAIN") = vm.swappiness=10 ]]
+[[ -z $(compgen -G "$SYSCTL_MAIN.network-backup.*") ]]
+LOADER_RC=0
+configure_network
+[[ $(stat -c %Y "$CONF_FILE") = 1 ]]
+grep -Fx '# network-optimization disabled: vm.swappiness=10' "$SYSCTL_MAIN"
+grep -Fx 'vm.swappiness=10' "$SYSCTL_MAIN".network-backup.*
+''')
+
     def test_no_conflict_is_byte_identical(self):
         self.run_shell(r'''
 mkdir "$PWD/etc"
@@ -181,6 +237,7 @@ cmp expected "$PWD/etc/a.conf"
             '''mv() { return 1; }''',
             '''config_targets() { printf 'fs.file-max=123\\n'; return 1; }''',
             '''awk() { if [[ "$*" = *canonical* ]]; then printf partial; return 1; fi; command awk "$@"; }''',
+            '''awk() { if [[ "$2" = mode=rewrite ]]; then printf partial; return 1; fi; command awk "$@"; }''',
         ]
         for fault in faults:
             with self.subTest(fault=fault):

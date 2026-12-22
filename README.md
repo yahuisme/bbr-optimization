@@ -1,6 +1,6 @@
 # VPS BBR 一键网络优化脚本
 
-版本：`v26.12.18`
+版本：`v26.12.22`
 
 ## 使用
 
@@ -12,7 +12,7 @@
 curl -fsSLo network-optimization.sh https://raw.githubusercontent.com/yahuisme/network-optimization/main/script.sh && bash network-optimization.sh
 ```
 
-调整 TCP 参数，内核支持时启用 BBR。配置写入 `/etc/sysctl.d/99-network-optimization.conf`；其他配置中的同名参数会先备份再注释。
+调整 TCP 参数，内核支持时启用 BBR。配置写入 `/etc/sysctl.d/99-network-optimization.conf`；其他配置中的同名参数会先备份再注释。重复运行时，若仅生成时间不同、无同名冲突且运行值符合目标，则不改写、备份或重新加载 sysctl 配置。
 
 ## 恢复与卸载
 

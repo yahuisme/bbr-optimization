@@ -9,7 +9,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[1]
 NAMES = (
     "calculate_parameters", "show_optimization_plan", "add_conf", "apply_optimizations", "config_targets",
     "same_value", "file_max_at_least", "apply_and_verify", "list_backups", "manage_backups",
-    "neutralize_sysctl", "stage_sysctl_takeover", "configure_network",
+    "neutralize_sysctl", "target_matches", "report_verified", "stage_sysctl_takeover", "configure_network",
 )
 SOURCE = (ROOT / "script.sh").read_text().replace(
     '/proc/sys', '$PWD/proc/sys').replace('/proc/cpuinfo', '$PWD/proc/cpuinfo')
@@ -86,7 +86,7 @@ apply_optimizations
         self.run_shell(r'''
 printf 'fs.file-max = 262144\n' > "$CONF_FILE"
 OVERRIDE=2097152
-apply_and_verify
+apply_and_verify "$(config_targets "$CONF_FILE")"
 ''')
 
 
@@ -122,7 +122,7 @@ BOLD= NC=
 swapon() { :; }
 show_optimization_plan
 printf 'net.ipv4.tcp_congestion_control=bbr\nnet.core.default_qdisc=fq\nnet.ipv4.tcp_tw_reuse=1\n' > "$CONF_FILE"
-apply_and_verify
+apply_and_verify "$(config_targets "$CONF_FILE")"
 [[ $(grep -c '^-n ' calls) == 3 ]]
 """)
         self.assertIn('文件句柄：至少 262144', result.stdout)
@@ -138,11 +138,11 @@ awk() {
 }
 printf 'vm.swappiness = 10\n' > "$CONF_FILE"
 OTHER_OVERRIDE=40
-if apply_and_verify; then exit 80; fi
+if apply_and_verify "$(config_targets "$CONF_FILE")"; then exit 80; fi
 [[ $(<vm.swappiness) == 40 ]]
 printf 'net.ipv4.tcp_rmem = 8192 262144 8388608\n' > "$CONF_FILE"
 sysctl() { if [[ $1 == -n ]]; then printf '8192\t 262144\t8388608\n'; fi; }
-apply_and_verify
+apply_and_verify "$(config_targets "$CONF_FILE")"
 ''')
 
     def test_verification_boundaries(self):
@@ -163,7 +163,7 @@ apply_and_verify
                 result = self.run_shell(f'''
 printf 'fs.file-max = %s\\n' '{target}' > "$CONF_FILE"
 OVERRIDE='{actual}'
-if apply_and_verify; then rc=0; else rc=$?; fi
+if apply_and_verify "$(config_targets "$CONF_FILE")"; then rc=0; else rc=$?; fi
 [[ $rc {'-eq' if ok else '-ne'} 0 ]]
 ''')
                 self.assertEqual("SUCCESS" in result.stdout, ok)
@@ -175,7 +175,7 @@ if apply_and_verify; then rc=0; else rc=$?; fi
 printf 'fs.file-max = 262144\\n' > "$CONF_FILE"
 OVERRIDE=2097152
 {fault}
-if apply_and_verify; then exit 80; else rc=$?; fi
+if apply_and_verify "$(config_targets "$CONF_FILE")"; then exit 80; else rc=$?; fi
 [[ {1 if fault.startswith('READ') else 7} -eq $rc ]]
 ''')
                 self.assertNotIn("SUCCESS", result.stdout)
@@ -186,23 +186,22 @@ if apply_and_verify; then exit 80; else rc=$?; fi
                 self.run_shell(f'''
 printf 'fs.file-max = 262144\\nvm.swappiness = 10\\n' > "$CONF_FILE"
 OVERRIDE=2097152 OTHER_OVERRIDE={value}
-if apply_and_verify; then exit 80; fi
+if apply_and_verify "$(config_targets "$CONF_FILE")"; then exit 80; fi
 ''')
 
-    def test_reparse_partial_failure_or_empty_targets_restores_before_loading(self):
+    def test_staged_parser_failure_or_empty_targets_abort_before_loading(self):
         for result in ("printf 'vm.swappiness=10\\n'; return 7", "return 0"):
             with self.subTest(parser=result):
                 self.run_shell(r'''
 printf original > "$CONF_FILE"
-eval "$(declare -f config_targets | sed '1s/config_targets/original_targets/')"
 config_targets() {
-    if [[ "$1" = "$CONF_FILE" ]]; then
+    [[ "$1" = "$CONF_FILE".tmp.* ]] || return 99
+    touch parsed
 ''' + result + r'''
-    else original_targets "$@"; fi
 }
 if configure_network; then exit 80; fi
 [[ $(cat "$CONF_FILE") = original && $(cat vm.swappiness) = 60 ]]
-[[ ! -e loaded ]]
+[[ -e parsed && ! -e loaded ]]
 [[ -z $(compgen -G "$CONF_FILE.runtime.*") ]]
 ''')
 

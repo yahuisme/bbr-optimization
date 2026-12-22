@@ -121,12 +121,11 @@ backups=("$CONF_FILE".bak_*)
 printf 'vm.swappiness=45\n' > "$CONF_FILE"
 diff() { touch compare_attempted; return 2; }
 if configure_network; then exit 80; else [[ $? = 1 ]]; fi
-[[ -e compare_attempted && -e loaded && $(cat vm.swappiness) = 10 ]]
-previous=("$CONF_FILE".previous.*)
-[[ ${#previous[@]} = 1 && $(cat "${previous[0]}") = vm.swappiness=45 ]]
-[[ -z $(compgen -G "$CONF_FILE.bak_*") ]]
+[[ -e compare_attempted && ! -e loaded && $(cat vm.swappiness) = 60 ]]
+[[ $(cat "$CONF_FILE") = vm.swappiness=45 ]]
+[[ -z $(compgen -G "$CONF_FILE.bak_*") && -z $(compgen -G "$CONF_FILE.previous.*") ]]
 ''')
-        self.assertIn('备份管理失败', result.stderr)
+        self.assertIn('无法比较现有配置', result.stderr)
 
     def test_failed_backup_inventory_never_loads_partial_results(self):
         result = self.run_restore(r'''

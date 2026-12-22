@@ -3,11 +3,11 @@
 # ==============================================================================
 # Linux TCP/IP & BBR 智能优化脚本
 #
-# 版本: v26.12.18
+# 版本: v26.12.22
 # ==============================================================================
 
 # --- 脚本版本号定义 ---
-SCRIPT_VERSION="v26.12.18"
+SCRIPT_VERSION="v26.12.22"
 
 set -Eeuo pipefail
 
@@ -160,10 +160,13 @@ manage_backups() {
     return "$rc"
 }
 
-# Rewrite exact assignments only. procps swaps dots/slashes when dot comes first.
+# Scan returns file indexes, not paths; rewrite works from the exact backup.
+# procps swaps dots/slashes when dot comes first.
 # Preserve all unmatched assignments, including globs, without expanding them.
 neutralize_sysctl() {
-    awk -v targets="$targets" '
+    local mode=$1
+    shift
+    awk -v mode="$mode" -v targets="$targets" '
     function canonical(k, first) {
         first=match(k, /[.\/]/)
         if (first && substr(k,first,1)==".") {
@@ -172,27 +175,31 @@ neutralize_sysctl() {
         return k
     }
     BEGIN {
+        for (i=1;i<ARGC;i++) pos[ARGV[i]]=i-1
         n=split(targets, a, "\n")
         for (i=1;i<=n;i++) { split(a[i], b, "="); managed[canonical(b[1])]=1 }
     }
     {
-        line=$0; key=line
+        key=$0
         sub(/^[[:space:]]+/, "", key)
         if (key !~ /^[#;]/ && index(key,"=")) {
             sub(/=.*/, "", key); sub(/[[:space:]]+$/, "", key)
             sub(/^-/, "", key)
-            if (canonical(key) in managed) { line="# network-optimization disabled: " line; changed=1 }
+            if (canonical(key) in managed) {
+                if (mode == "scan") { print pos[FILENAME]; nextfile }
+                $0="# network-optimization disabled: " $0; changed=1
+            }
         }
-        print line
+        if (mode == "rewrite") print
     }
-    END { if (!changed) exit 3 }' "$1"
+    END { if (mode == "rewrite" && !changed) exit 1 }' "$@"
 }
 
 # Stage all *.conf inputs before touching originals, regardless of basename.
 # Real paths deduplicate aliases (including sysctl.conf).
 stage_sysctl_takeover() {
-    local dir file real output backup
-    local -a candidates=()
+    local dir file real output backup matches index last_byte
+    local -a candidates=() inputs=()
     local -A seen=()
     for dir in "${SYSCTL_DIRS[@]}"; do
         [[ -d "$dir" ]] || continue
@@ -211,27 +218,28 @@ stage_sysctl_takeover() {
         [[ ${seen[$real]+yes} ]] && continue
         seen[$real]=1
         [[ -f "$real" && -r "$real" ]] || return 1
-        # Unrelated vendor files may live on a read-only mount. Stage in our
-        # writable config directory; only changed originals need adjacent backups.
-        output=$(mktemp "${CONF_FILE%/*}/${real##*/}.network-stage.XXXXXX") || return 1
-        takeover_staged+=("$output")
-        local parse_rc=0
-        neutralize_sysctl "$real" > "$output" || parse_rc=$?
-        [[ "$parse_rc" -eq 3 ]] && continue
-        if [[ "$parse_rc" -ne 0 ]]; then
-            error "无法解析配置：$file；未接管参数。"
-            return 1
-        fi
-        # awk prints a final newline; retain an original unterminated last line.
-        local last_byte
-        last_byte=$(tail -c 1 -- "$real") || return 1
-        if [[ -n "$last_byte" ]]; then truncate -s -1 -- "$output" || return 1; fi
+        inputs+=("$real")
+    done
+    (( ${#inputs[@]} )) || return 0
+    if ! matches=$(neutralize_sysctl scan "${inputs[@]}"); then
+        error "无法扫描 sysctl 配置，未接管参数。"
+        return 1
+    fi
+    [[ -n "$matches" ]] || return 0
+    while IFS= read -r index; do
+        [[ $index =~ ^[0-9]+$ && $index -lt ${#inputs[@]} ]] || return 1
+        real=${inputs[index]}
         backup=$(mktemp "${real}.network-backup.XXXXXX") || return 1
         takeover_backups+=("$backup")
         cp -p -- "$real" "$backup" || return 1
-        takeover_files+=("$real")
+        output=$(mktemp "${CONF_FILE%/*}/${real##*/}.network-stage.XXXXXX") || return 1
         takeover_outputs+=("$output")
-    done
+        neutralize_sysctl rewrite "$backup" > "$output" || return 1
+        # awk prints a final newline; retain an original unterminated last line.
+        last_byte=$(tail -c 1 -- "$backup") || return 1
+        if [[ -n "$last_byte" ]]; then truncate -s -1 -- "$output" || return 1; fi
+        takeover_files+=("$real")
+    done <<< "$matches"
 }
 
 append_swap_fstab_entry() {
@@ -634,47 +642,48 @@ file_max_at_least() {
         { (( ${#actual} == ${#target} )) && [[ $actual > "$target" || $actual == "$target" ]]; }
 }
 
+target_matches() {
+    if [[ $1 = fs.file-max ]]; then file_max_at_least "$2" "$3"
+    else same_value "$2" "$3"; fi
+}
+
+report_verified() {
+    success "$1"
+    printf '  %s：%s\n' "拥塞控制" "${verified[net.ipv4.tcp_congestion_control]-$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '无法读取')}"
+    printf '  %s：%s\n' "队列算法" "${verified[net.core.default_qdisc]-$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '无法读取')}"
+    printf '  %s：%s\n' "TCP 复用" "${verified[net.ipv4.tcp_tw_reuse]-$(sysctl -n net.ipv4.tcp_tw_reuse 2>/dev/null || echo '无法读取')}"
+    printf '  %s：%s\n' "配置文件" "$CONF_FILE"
+}
+
 apply_and_verify() {
+    local rc=0 key target actual targets=$1
+    local -A verified=()
+    [[ -n "$targets" ]] || return 1
     section "应用并验证"
     step 1 2 "正在加载 sysctl 配置..."
-    local rc=0 key target actual targets
-    local -A verified=()
-    if ! targets=$(config_targets "$CONF_FILE") || [[ -z "$targets" ]]; then
-        error "配置目标解析失败或为空，未加载 sysctl 配置。"
-        return 1
-    fi
     sysctl -p "$CONF_FILE" >/dev/null 2>&1 || rc=$?
     step 2 2 "正在逐项读回生成的配置..."
     while IFS='=' read -r key target; do
         if ! actual=$(sysctl -n "$key" 2>/dev/null) ||
-           ! { if [[ "$key" = fs.file-max ]]; then
-                   file_max_at_least "$actual" "$target"
-               else
-                   same_value "$actual" "$target"
-               fi; }; then
+           ! target_matches "$key" "$actual" "$target"; then
             warning "参数未达到目标：$key（目标：$target；实际：${actual:-无法读取}）"
             [[ "$rc" -ne 0 ]] || rc=1
         else
             verified["$key"]=$actual
         fi
     done <<< "$targets"
-    if [[ "$rc" -eq 0 ]]; then
-        success "生成的配置已逐项验证生效。"
-        printf '  %s：%s\n' "拥塞控制" "${verified[net.ipv4.tcp_congestion_control]-$(sysctl -n net.ipv4.tcp_congestion_control 2>/dev/null || echo '无法读取')}"
-        printf '  %s：%s\n' "队列算法" "${verified[net.core.default_qdisc]-$(sysctl -n net.core.default_qdisc 2>/dev/null || echo '无法读取')}"
-        printf '  %s：%s\n' "TCP 复用" "${verified[net.ipv4.tcp_tw_reuse]-$(sysctl -n net.ipv4.tcp_tw_reuse 2>/dev/null || echo '无法读取')}"
-        printf '  %s：%s\n' "配置文件" "$CONF_FILE"
-    fi
+    if [[ "$rc" -eq 0 ]]; then report_verified "生成的配置已逐项验证生效。"; fi
     return "$rc"
 }
 
 configure_network() {
     # restore shares the same file/runtime transaction, without takeover/rotation.
     local restore_source="${1:-}"
-    local staged previous="" snapshot key target actual targets rc=0
-    local committed=false config_restore_failed=false
+    local staged previous="" snapshot="" key target actual targets rc=0
+    local committed=false config_restore_failed=false config_changed=true runtime_changed=false
     local config_real i touched=0
-    local -a takeover_files=() takeover_outputs=() takeover_backups=() takeover_staged=()
+    local -A verified=()
+    local -a runtime=() takeover_files=() takeover_outputs=() takeover_backups=()
     if [[ -L "$CONF_FILE" && ! -f "$CONF_FILE" ]]; then
         error "配置符号链接未指向普通文件，未修改：$CONF_FILE"
         return 1
@@ -697,17 +706,44 @@ configure_network() {
         error "配置目标解析失败或为空，原配置未停用。"
         return 1
     fi
-    snapshot=$(mktemp "${CONF_FILE}.runtime.XXXXXX") || { rm -f -- "$staged"; return 1; }
+    # Restore always publishes the exact selected backup and loads it.
+    if [[ -z "$restore_source" && -f "$CONF_FILE" ]]; then
+        if diff -I '^# 生成时间: ' -- "$CONF_FILE" "$staged" >/dev/null; then
+            config_changed=false
+        elif [[ $? -ne 1 ]]; then
+            error "无法比较现有配置，未应用优化。"
+            rm -f -- "$staged"
+            return 1
+        fi
+    fi
     while IFS='=' read -r key target; do
-        if ! actual=$(sysctl -n "$key") || ! printf '%s=%s\n' "$key" "$actual" >> "$snapshot"; then rc=1; break; fi
+        if ! actual=$(sysctl -n "$key") || [[ $actual = *$'\n'* ]]; then
+            error "无法取得有效运行值快照：$key"
+            rm -f -- "$staged"
+            return 1
+        fi
+        runtime+=("$key=$actual")
+        if [[ "$config_changed" = false ]]; then
+            target_matches "$key" "$actual" "$target" || runtime_changed=true
+            verified["$key"]=$actual
+        fi
     done <<< "$targets"
-    if [[ "$rc" -eq 0 && -f "$CONF_FILE" ]]; then
+    if [[ -z "$restore_source" ]] && ! stage_sysctl_takeover; then rc=1; fi
+    if [[ "$rc" -eq 0 && "$config_changed" = false && "$runtime_changed" = false && ${#takeover_files[@]} -eq 0 ]]; then
+        rm -f -- "$staged" || return 1
+        report_verified "配置及运行值均符合目标，跳过写入和加载。"
+        return 0
+    fi
+    if [[ "$rc" -eq 0 ]]; then
+        snapshot=$(mktemp "${CONF_FILE}.runtime.XXXXXX") &&
+            printf '%s\n' "${runtime[@]}" > "$snapshot" || rc=1
+    fi
+    if [[ "$rc" -eq 0 && "$config_changed" = true && -f "$CONF_FILE" ]]; then
         previous=$(mktemp "${CONF_FILE}.previous.XXXXXX") || rc=1
         if [[ "$rc" -eq 0 ]] && ! cp -p -- "$CONF_FILE" "$previous"; then rc=1; fi
     fi
-    if [[ -z "$restore_source" && "$rc" -eq 0 ]] && ! stage_sysctl_takeover; then rc=1; fi
     if [[ "$rc" -ne 0 ]]; then
-        rm -f -- "$staged" "$snapshot" "${takeover_staged[@]}" "${takeover_backups[@]}"
+        rm -f -- "$staged" "$snapshot" "${takeover_outputs[@]}" "${takeover_backups[@]}"
         [[ -z "$previous" ]] || rm -f -- "$previous"
         return 1
     fi
@@ -716,10 +752,12 @@ configure_network() {
     trap 'network_signal_rc=130; rc=130' INT
     trap 'network_signal_rc=143; rc=143' TERM
     # Write through resolved targets: retain symlinks, inode permissions and owners.
-    if [[ -e "$config_real" ]]; then
-        if ! cat -- "$staged" > "$config_real" || ! cmp -s -- "$staged" "$config_real"; then rc=1; fi
-    else
-        mv -f -- "$staged" "$config_real" || rc=1
+    if [[ "$config_changed" = true ]]; then
+        if [[ -e "$config_real" ]]; then
+            if ! cat -- "$staged" > "$config_real" || ! cmp -s -- "$staged" "$config_real"; then rc=1; fi
+        else
+            mv -f -- "$staged" "$config_real" || rc=1
+        fi
     fi
     if [[ "$rc" -eq 0 ]]; then
         for ((i=0; i<${#takeover_files[@]}; i++)); do
@@ -729,7 +767,7 @@ configure_network() {
                ! cmp -s -- "${takeover_outputs[i]}" "${takeover_files[i]}"; then rc=1; break; fi
         done
     fi
-    if [[ "$rc" -eq 0 ]]; then apply_and_verify || rc=$?; fi
+    if [[ "$rc" -eq 0 ]]; then apply_and_verify "$targets" || rc=$?; fi
     if [[ "$network_signal_rc" -ne 0 ]]; then rc=$network_signal_rc; fi
     if [[ "$rc" -ne 0 ]]; then
         if [[ -n "$previous" ]]; then
@@ -737,7 +775,7 @@ configure_network() {
                 config_restore_failed=true
                 error "配置恢复失败，保留：$previous"
             fi
-        else
+        elif [[ "$config_changed" = true ]]; then
             if ! rm -f -- "$config_real"; then
                 config_restore_failed=true
                 error "无法撤销新配置"
@@ -779,21 +817,16 @@ configure_network() {
     if [[ "$network_signal_rc" -ne 0 ]]; then rc=$network_signal_rc; fi
     if [[ "$committed" = true ]]; then
         for i in "${takeover_backups[@]}"; do warning "同名参数已停用，原文件备份：$i"; done
-        if [[ -z "$restore_source" && -n "$previous" ]]; then
-            # Do not evict useful recovery points on reruns that only refresh the timestamp.
-            local diff_rc=0
-            diff -I '^# 生成时间: ' -- "$previous" "$staged" >/dev/null || diff_rc=$?
-            if [[ "$diff_rc" -gt 1 ]] || { [[ "$diff_rc" -eq 1 ]] && ! manage_backups "$previous"; }; then
-                warning "已应用配置，但备份管理失败；保留原配置：$previous"
-                config_restore_failed=true
-                rc=1
-            fi
+        if [[ -z "$restore_source" && -n "$previous" ]] && ! manage_backups "$previous"; then
+            warning "已应用配置，但备份管理失败；保留原配置：$previous"
+            config_restore_failed=true
+            rc=1
         fi
         rm -f -- "$snapshot" || rc=1
     elif [[ "$config_restore_failed" = false ]]; then
         rm -f -- "${takeover_backups[@]}" || return 1
     fi
-    rm -f -- "$staged" "${takeover_staged[@]}" || return 1
+    rm -f -- "$staged" "${takeover_outputs[@]}" || return 1
     if [[ -n "$previous" && "$config_restore_failed" = false ]]; then rm -f -- "$previous"; fi
     return "$rc"
 }
