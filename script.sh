@@ -3,11 +3,11 @@
 # ==============================================================================
 # Linux TCP/IP & BBR 智能优化脚本
 #
-# 版本: v26.12.22
+# 版本: v26.12.25
 # ==============================================================================
 
 # --- 脚本版本号定义 ---
-SCRIPT_VERSION="v26.12.22"
+SCRIPT_VERSION="v26.12.25"
 
 set -Eeuo pipefail
 
@@ -747,7 +747,7 @@ configure_network() {
         [[ -z "$previous" ]] || rm -f -- "$previous"
         return 1
     fi
-    local network_signal_rc=0 saved_int saved_term
+    local network_signal_rc=0 saved_int saved_term load_attempted=false
     saved_int=$(trap -p INT); saved_term=$(trap -p TERM)
     trap 'network_signal_rc=130; rc=130' INT
     trap 'network_signal_rc=143; rc=143' TERM
@@ -767,7 +767,10 @@ configure_network() {
                ! cmp -s -- "${takeover_outputs[i]}" "${takeover_files[i]}"; then rc=1; break; fi
         done
     fi
-    if [[ "$rc" -eq 0 ]]; then apply_and_verify "$targets" || rc=$?; fi
+    if [[ "$rc" -eq 0 ]]; then
+        load_attempted=true
+        apply_and_verify "$targets" || rc=$?
+    fi
     if [[ "$network_signal_rc" -ne 0 ]]; then rc=$network_signal_rc; fi
     if [[ "$rc" -ne 0 ]]; then
         if [[ -n "$previous" ]]; then
@@ -788,8 +791,9 @@ configure_network() {
                 error "配置恢复失败，保留：${takeover_backups[i]}"
             fi
         done
+        # A file-only failure must not undo independent runtime changes.
         local restore_failed=false
-        while IFS='=' read -r key target; do
+        while [[ $load_attempted == true ]] && IFS='=' read -r key target; do
             if ! actual=$(sysctl -n "$key" 2>/dev/null) || ! same_value "$actual" "$target"; then
                 if ! sysctl -w "$key=$target" >/dev/null ||
                    ! actual=$(sysctl -n "$key") ||

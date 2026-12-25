@@ -228,6 +228,21 @@ cmp expected "$PWD/etc/a.conf"
 [[ ! -e "$CONF_FILE" && ! -e loaded ]]
 ''')
 
+    def test_file_failure_before_load_leaves_runtime_alone(self):
+        self.run_shell(r'''
+printf 'vm.swappiness=99\n' > "$SYSCTL_MAIN"
+cat() {
+    if [[ $* == *network-stage.* ]]; then
+        printf '42\n' > vm.swappiness  # independent runtime change
+        return 1
+    fi
+    command cat "$@"
+}
+if configure_network; then exit 80; fi
+[[ ! -e loaded && ! -e "$CONF_FILE" && $(<"$SYSCTL_MAIN") == vm.swappiness=99 ]]
+[[ $(<vm.swappiness) == 42 && ! -e restored ]]
+''')
+
     def test_multifile_rollback_faults(self):
         faults = [
             'LOADER_RC=7',
