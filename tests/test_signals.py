@@ -18,6 +18,7 @@ class SignalTests(unittest.TestCase):
                 target.chmod(0o700)
             fixture = root / 'fixture.sh'
             fixture.write_text(functions + '\n' + setup + '\n' + body)
+            subprocess.run(['bash', '-n', str(fixture)], check=True)
             result = subprocess.run(['bash', str(fixture)], cwd=temp, text=True,
                                     capture_output=True, timeout=15)
             self.assertEqual(result.returncode, expected, result.stdout + result.stderr)

@@ -68,8 +68,11 @@ printf '60\n' > "$PWD/vm.swappiness"
 class FileMaxTests(unittest.TestCase):
     def run_shell(self, body):
         with tempfile.TemporaryDirectory(prefix="network-filemax-") as tmp:
+            fixture = pathlib.Path(tmp) / 'fixture.sh'
+            fixture.write_text(FUNCTIONS + "\n" + SETUP + "\n" + body)
+            subprocess.run(['bash', '-n', str(fixture)], check=True)
             result = subprocess.run(
-                ["bash", "-c", FUNCTIONS + "\n" + SETUP + "\n" + body],
+                ["bash", str(fixture)],
                 cwd=tmp, text=True, capture_output=True, timeout=15,
             )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

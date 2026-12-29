@@ -5,19 +5,8 @@
 在仓库目录执行（先确认共同 slice 的 `MemoryMax` ≤4 GiB、`MemorySwapMax=0`）：
 
 ```bash
-systemd-run --quiet --pipe --wait --collect --slice=hermes-vps-audit.slice \
-  -p MemoryMax=1G -p MemorySwapMax=0 --working-directory="$PWD" \
-  --setenv=TMPDIR=/root/.hermes/cache/scratch --setenv=PYTHONDONTWRITEBYTECODE=1 \
-  python3 -m unittest discover -s tests -v
-```
-
-静态检查也放在相同隔离范围：
-
-```bash
-systemd-run --quiet --pipe --wait --collect --slice=hermes-vps-audit.slice \
-  -p MemoryMax=1G -p MemorySwapMax=0 --working-directory="$PWD" \
-  --setenv=TMPDIR=/root/.hermes/cache/scratch --setenv=PYTHONDONTWRITEBYTECODE=1 \
-  bash -c 'bash -n script.sh && shellcheck script.sh'
+/opt/test-tools/bin/run-bounded-test /opt/test-tools/run-in-repo "$PWD" \
+  bash -ec 'bash -n script.sh; shellcheck script.sh; python3 -m unittest discover -s tests -v'
 ```
 
 - `test_file_max.py`：最小值语义、目标解析、加载/读回失败及局部恢复；作为共享函数提取和 mock 边界。

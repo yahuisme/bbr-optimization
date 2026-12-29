@@ -3,11 +3,11 @@
 # ==============================================================================
 # Linux TCP/IP & BBR 智能优化脚本
 #
-# 版本: v26.12.25
+# 版本: v26.12.29
 # ==============================================================================
 
 # --- 脚本版本号定义 ---
-SCRIPT_VERSION="v26.12.25"
+SCRIPT_VERSION="v26.12.29"
 
 set -Eeuo pipefail
 
@@ -332,7 +332,11 @@ configure_swap() {
         return
     fi
     local new_swap="" old_swap="" fstab_real fstab_copy="" fstab_staged="" fstab_before fstab_now
-    local active_list raw_name active_swap failed=0 installed=false
+    local active_list raw_name active_swap failed=0 installed=false swap_before="" new_swap_id
+    if [[ $managed_active = true ]]; then
+        [[ -f $SWAP_FILE && ! -L $SWAP_FILE ]] || return 1
+        swap_before=$(stat -c '%d:%i %f:%s:%z' -- "$SWAP_FILE") || return 1
+    fi
     local priority options entry_source entry_type entry_options option fstab_entries find_rc=0
     local -A swap_options=()
     local signal_rc=0 saved_signals
@@ -366,6 +370,7 @@ prepare_swap() {
     (( signal_rc == 0 )) || return 1
     chmod 600 "$new_swap" || { error "无法设置 Swap 文件权限。"; return 1; }
     mkswap "$new_swap" >/dev/null || { error "Swap 初始化失败。"; return 1; }
+    new_swap_id=$(stat -c '%d:%i' -- "$new_swap") || return 1
     (( signal_rc == 0 )) || return 1
     fstab_real=$(realpath -e -- /etc/fstab) && [[ -f "$fstab_real" ]] || return 1
     fstab_before=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$fstab_real") || return 1
@@ -381,6 +386,7 @@ prepare_swap() {
         return 1
     fi
     # Resolve fstab UUID/LABEL aliases without activating any inactive entries.
+    local active_now=false
     fstab_entries=$(findmnt --fstab --tab-file "$fstab_copy" --evaluate --noheadings --raw --output SOURCE,FSTYPE,OPTIONS) || find_rc=$?
     if [[ "$find_rc" -gt 1 || ( "$find_rc" -ne 0 && -n "$fstab_entries" ) ]]; then
         return 1
@@ -388,6 +394,7 @@ prepare_swap() {
     while read -r raw_name priority; do
         [[ -n "$raw_name" ]] || continue
         [[ "$priority" =~ ^-?[0-9]+$ ]] || return 1
+        if [[ $raw_name == "$SWAP_FILE" ]]; then active_now=true; fi
         options=""
         while read -r entry_source entry_type entry_options; do
             [[ "$entry_source" = "$raw_name" && "$entry_type" = swap ]] || continue
@@ -401,6 +408,13 @@ prepare_swap() {
         done <<< "$fstab_entries"
         swap_options["$raw_name"]=$options
     done <<< "$active_list"
+    # Reject drift before stopping even the first partition.
+    if [[ $managed_active != "$active_now" || -L $SWAP_FILE ]] ||
+       [[ -z $swap_before && -e $SWAP_FILE ]] ||
+       [[ -n $swap_before && $(stat -c '%d:%i %f:%s:%z' -- "$SWAP_FILE") != "$swap_before" ]]; then
+        error "Swap 活动状态或文件已变更，未停用任何 Swap。"
+        return 1
+    fi
 }
 
 apply_swap() {
@@ -414,7 +428,15 @@ apply_swap() {
             break
         fi
     done <<< "$active_list"
-    if [[ "$failed" -eq 0 && -e "$SWAP_FILE" ]]; then
+    # Allocation and swapoff may take time. Only move the original active file.
+    local swap_now swap_path_safe=true
+    if [[ $failed -eq 0 && -n $swap_before ]] &&
+       { ! swap_now=$(stat -c '%d:%i %f:%s:%z' -- "$SWAP_FILE") || [[ $swap_now != "$swap_before" ]]; }; then
+        error "Swap 文件已变更，保留当前路径：$SWAP_FILE"
+        swap_path_safe=false
+        failed=1
+    fi
+    if [[ "$failed" -eq 0 && -n "$swap_before" ]]; then
         old_swap=$(mktemp "${SWAP_FILE}.old.XXXXXX") || failed=1
         if [[ "$failed" -eq 0 ]]; then
             if ! mv -f -- "$SWAP_FILE" "$old_swap"; then
@@ -429,7 +451,7 @@ apply_swap() {
         fi
     fi
     if [[ "$failed" -eq 0 ]]; then
-        if mv -f -- "$new_swap" "$SWAP_FILE"; then
+        if mv -nT -- "$new_swap" "$SWAP_FILE" && [[ ! -e "$new_swap" ]]; then
             installed=true
         else
             [[ -e "$new_swap" || ! -e "$SWAP_FILE" ]] || installed=true
@@ -453,9 +475,12 @@ apply_swap() {
     if [[ "$failed" -eq 0 ]]; then mv -fT -- "$fstab_staged" "$fstab_real" || failed=1; fi
     if [[ "$failed" -ne 0 ]]; then
         # Never unlink a file that may still be active; recover independent items.
-        local now_active swap_path_safe=true recovery_failed=false
+        local now_active recovery_failed=false
         if [[ "$installed" = true ]]; then
-            if ! now_active=$(swapon --show=NAME --noheadings --raw); then
+            if [[ $(stat -c '%d:%i' -- "$SWAP_FILE") != "$new_swap_id" ]]; then
+                error "新 Swap 文件已被替换，保留：$old_swap $fstab_copy"
+                swap_path_safe=false
+            elif ! now_active=$(swapon --show=NAME --noheadings --raw); then
                 error "无法确认 Swap 状态；保留恢复文件：$old_swap $fstab_copy"
                 swap_path_safe=false
             elif grep -Fxq "$SWAP_FILE" <<< "$now_active" && ! swapoff "$SWAP_FILE" &&
@@ -464,11 +489,14 @@ apply_swap() {
                 error "无法关闭新 Swap；保留恢复文件：$old_swap $fstab_copy"
                 swap_path_safe=false
             fi
-            if [[ "$swap_path_safe" = true ]] && ! rm -f -- "$SWAP_FILE"; then
+            if [[ "$swap_path_safe" = true ]] &&
+               { [[ $(stat -c '%d:%i' -- "$SWAP_FILE") != "$new_swap_id" ]] || ! rm -f -- "$SWAP_FILE"; }; then
+                error "无法安全移除新 Swap，保留：$old_swap $fstab_copy"
                 swap_path_safe=false
             fi
         fi
-        if [[ "$swap_path_safe" = true && -n "$old_swap" ]] && ! mv -f -- "$old_swap" "$SWAP_FILE"; then
+        if [[ "$swap_path_safe" = true && -n "$old_swap" ]] &&
+           { ! mv -nT -- "$old_swap" "$SWAP_FILE" || [[ -e "$old_swap" ]]; }; then
             error "旧 Swap 文件恢复失败，保留：$old_swap $fstab_copy"
             swap_path_safe=false
         fi
@@ -495,7 +523,11 @@ apply_swap() {
             while read -r raw_name priority; do
                 [[ -n "$raw_name" && -z "${active_names[$raw_name]:-}" ]] || continue
                 printf -v active_swap '%b' "$raw_name"
-                if [[ "$active_swap" = "$SWAP_FILE" && "$swap_path_safe" = false ]]; then continue; fi
+                if [[ $active_swap = "$SWAP_FILE" ]] && { [[ $swap_path_safe = false ]] ||
+                    [[ $(stat -c '%d:%i' -- "$active_swap") != "${swap_before%% *}" ]]; }; then
+                    recovery_failed=true
+                    continue
+                fi
                 local -a restore_args=()
                 if [[ "$priority" -ge 0 ]]; then restore_args+=(-p "$priority"); fi
                 if [[ -n "${swap_options[$raw_name]}" ]]; then restore_args+=(-o "${swap_options[$raw_name]}"); fi
@@ -681,7 +713,8 @@ configure_network() {
     local restore_source="${1:-}"
     local staged previous="" snapshot="" key target actual targets rc=0
     local committed=false config_restore_failed=false config_changed=true runtime_changed=false
-    local config_real i touched=0
+    local config_real config_before="" config_now i pending=""
+    local -a written=() identities=() originals=() expected=()
     local -A verified=()
     local -a runtime=() takeover_files=() takeover_outputs=() takeover_backups=()
     if [[ -L "$CONF_FILE" && ! -f "$CONF_FILE" ]]; then
@@ -689,7 +722,10 @@ configure_network() {
         return 1
     fi
     config_real=$(realpath -m -- "$CONF_FILE") || return 1
-    if [[ -e "$config_real" && ! -f "$config_real" ]]; then return 1; fi
+    if [[ -e "$config_real" ]]; then
+        [[ -f "$config_real" ]] || return 1
+        config_before=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$config_real") || return 1
+    fi
     staged=$(mktemp "${CONF_FILE}.tmp.XXXXXX") || return 1
     local CONF_WRITE_FILE="$staged"
     if ! { if [[ -n "$restore_source" ]]; then
@@ -738,7 +774,7 @@ configure_network() {
         snapshot=$(mktemp "${CONF_FILE}.runtime.XXXXXX") &&
             printf '%s\n' "${runtime[@]}" > "$snapshot" || rc=1
     fi
-    if [[ "$rc" -eq 0 && "$config_changed" = true && -f "$CONF_FILE" ]]; then
+    if [[ "$rc" -eq 0 && "$config_changed" = true && -n "$config_before" ]]; then
         previous=$(mktemp "${CONF_FILE}.previous.XXXXXX") || rc=1
         if [[ "$rc" -eq 0 ]] && ! cp -p -- "$CONF_FILE" "$previous"; then rc=1; fi
     fi
@@ -751,20 +787,47 @@ configure_network() {
     saved_int=$(trap -p INT); saved_term=$(trap -p TERM)
     trap 'network_signal_rc=130; rc=130' INT
     trap 'network_signal_rc=143; rc=143' TERM
-    # Write through resolved targets: retain symlinks, inode permissions and owners.
-    if [[ "$config_changed" = true ]]; then
-        if [[ -e "$config_real" ]]; then
-            if ! cat -- "$staged" > "$config_real" || ! cmp -s -- "$staged" "$config_real"; then rc=1; fi
-        else
-            mv -f -- "$staged" "$config_real" || rc=1
+    # Publish complete files only. Keep the independent staged bytes for rollback.
+    network_matches() {
+        local path=${written[$1]}
+        [[ ! -L $path && -f $path && $(stat -c '%d:%i:%f:%u:%g:%y' -- "$path") == "${identities[$1]}" ]] &&
+            cmp -s -- "${expected[$1]}" "$path"
+    }
+    publish_config() {
+        local path=$1 source=$2 original=$3 replace=-nT id status=0
+        pending=$(mktemp "${path}.publish.XXXXXX") || return 1
+        cat -- "$source" > "$pending" || return 1
+        if [[ -n $original ]]; then
+            cp --attributes-only --preserve=all -- "$path" "$pending" || return 1
+            replace=-fT
         fi
+        id=$(stat -c '%d:%i:%f:%u:%g:%y' -- "$pending") || return 1
+        if [[ -n $original ]] && { [[ -L $path || ! -f $path ]] || ! cmp -s -- "$original" "$path"; }; then
+            error "配置已变更或无法读取，未覆盖：$path"
+            return 1
+        fi
+        [[ $network_signal_rc == 0 ]] || return 1
+        mv "$replace" -- "$pending" "$path" || status=1
+        # A skipped -n can succeed; an interrupted rename can finish and fail.
+        if [[ -e $pending ]]; then error "无法发布配置，未覆盖：$path"; return 1; fi
+        pending=""
+        written+=("$path"); identities+=("$id"); originals+=("$original"); expected+=("$source")
+        return "$status"
+    }
+    if [[ -n $config_before ]] &&
+       { ! config_now=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$config_real") || [[ $config_now != "$config_before" || ! $CONF_FILE -ef $config_real ]]; }; then
+        error "配置已变更或无法读取，未覆盖：$CONF_FILE"
+        rc=1
+    elif [[ "$config_changed" = true ]]; then
+        publish_config "$config_real" "$staged" "$previous" || rc=1
     fi
     if [[ "$rc" -eq 0 ]]; then
         for ((i=0; i<${#takeover_files[@]}; i++)); do
             [[ "$rc" -eq 0 ]] || break
-            touched=$((i + 1))
-            if ! cat -- "${takeover_outputs[i]}" > "${takeover_files[i]}" ||
-               ! cmp -s -- "${takeover_outputs[i]}" "${takeover_files[i]}"; then rc=1; break; fi
+            publish_config "${takeover_files[i]}" "${takeover_outputs[i]}" "${takeover_backups[i]}" || rc=1
+        done
+        for i in "${!written[@]}"; do
+            network_matches "$i" || { rc=1; break; }
         done
     fi
     if [[ "$rc" -eq 0 ]]; then
@@ -773,23 +836,17 @@ configure_network() {
     fi
     if [[ "$network_signal_rc" -ne 0 ]]; then rc=$network_signal_rc; fi
     if [[ "$rc" -ne 0 ]]; then
-        if [[ -n "$previous" ]]; then
-            if ! cp -p -- "$previous" "$config_real" || ! cmp -s -- "$previous" "$config_real"; then
-                config_restore_failed=true
-                error "配置恢复失败，保留：$previous"
+        [[ -z $pending ]] || rm -f -- "$pending"
+        for i in "${!written[@]}"; do
+            if ! network_matches "$i"; then
+                error "配置已变更或无法确认，未回滚：${written[i]}"
+            elif [[ -z ${originals[i]} ]]; then
+                rm -f -- "${written[i]}" && continue
+            elif cp -p -- "${originals[i]}" "${written[i]}" && cmp -s -- "${originals[i]}" "${written[i]}"; then
+                continue
             fi
-        elif [[ "$config_changed" = true ]]; then
-            if ! rm -f -- "$config_real"; then
-                config_restore_failed=true
-                error "无法撤销新配置"
-            fi
-        fi
-        for ((i=0; i<touched; i++)); do
-            if ! cp -p -- "${takeover_backups[i]}" "${takeover_files[i]}" ||
-               ! cmp -s -- "${takeover_backups[i]}" "${takeover_files[i]}"; then
-                config_restore_failed=true
-                error "配置恢复失败，保留：${takeover_backups[i]}"
-            fi
+            config_restore_failed=true
+            error "配置恢复失败：${written[i]}${originals[i]:+，保留：${originals[i]}}"
         done
         # A file-only failure must not undo independent runtime changes.
         local restore_failed=false

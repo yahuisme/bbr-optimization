@@ -228,6 +228,58 @@ cmp expected "$PWD/etc/a.conf"
 [[ ! -e "$CONF_FILE" && ! -e loaded ]]
 ''')
 
+    def test_apply_preserves_concurrent_config_edits(self):
+        for changed in ('owned', 'external', 'existing'):
+            with self.subTest(changed=changed):
+                self.run_shell(f'CHANGE={changed}\n' + r"""
+printf 'vm.swappiness=99\n' > "$SYSCTL_MAIN"
+if [[ $CHANGE == existing ]]; then printf 'old\n' > "$CONF_FILE"; fi
+mktemp() {
+    if [[ $1 == *.runtime.* ]]; then
+        if [[ $CHANGE != external ]]; then printf 'external\n' > "$CONF_FILE"
+        else printf '# external\n' >> "$SYSCTL_MAIN"; fi
+    fi
+    command mktemp "$@"
+}
+if configure_network; then exit 80; fi
+[[ ! -e loaded && $(<vm.swappiness) == 60 ]]
+if [[ $CHANGE != external ]]; then
+    [[ $(<"$CONF_FILE") == external && $(<"$SYSCTL_MAIN") == vm.swappiness=99 ]]
+else
+    [[ ! -e $CONF_FILE && $(<"$SYSCTL_MAIN") == $'vm.swappiness=99\n# external' ]]
+fi
+""")
+
+    def test_rollback_preserves_post_publish_conflicts(self):
+        for change in ('new', 'edit', 'replace', 'link'):
+            with self.subTest(change=change):
+                self.run_shell(f'CHANGE={change}\n' + r'''
+printf 'vm.swappiness=99\n' > "$SYSCTL_MAIN"
+if [[ $CHANGE != new ]]; then printf 'original\n' > "$CONF_FILE"; fi
+eval "$(declare -f sysctl | sed '1s/sysctl/mock_sysctl/')"
+sysctl() {
+    mock_sysctl "$@" || return 1
+    [[ $1 == -p ]] || return 0
+    for path in "$CONF_FILE" "$SYSCTL_MAIN"; do
+        case $CHANGE in
+            new|edit) printf 'external\n' > "$path" ;;
+            replace) mv "$path" "$path.saved"; cp "$path.saved" "$path" ;;
+            link) mv "$path" "$path.saved"; ln -s "$path.saved" "$path" ;;
+        esac
+        cp "$path" "$path.expected"
+    done
+    return 7
+}
+if configure_network; then exit 80; else [[ $? == 7 ]]; fi
+[[ -e loaded && -e restored && $(<vm.swappiness) == 60 ]]
+for path in "$CONF_FILE" "$SYSCTL_MAIN"; do
+    cmp "$path.expected" "$path"
+    if [[ $CHANGE == link ]]; then [[ -L $path ]]; fi
+done
+grep -Fxq 'vm.swappiness=99' "$SYSCTL_MAIN".network-backup.*
+if [[ $CHANGE != new ]]; then grep -Fxq original "$CONF_FILE".previous.*; fi
+''')
+
     def test_file_failure_before_load_leaves_runtime_alone(self):
         self.run_shell(r'''
 printf 'vm.swappiness=99\n' > "$SYSCTL_MAIN"

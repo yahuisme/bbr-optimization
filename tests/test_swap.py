@@ -55,6 +55,7 @@ class SwapTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix='network-swap-') as temp:
             script = pathlib.Path(temp) / 'fixture.sh'
             script.write_text(functions() + '\n' + SETUP + '\n' + body)
+            subprocess.run(['bash', '-n', str(script)], check=True)
             result = subprocess.run(['bash', str(script)], cwd=temp, text=True,
                                     capture_output=True, timeout=15)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -365,6 +366,88 @@ configure_swap
 ! compgen -G "$SWAP_FILE.old.*"
 ! compgen -G "$SWAP_FILE.new.*"
 ''')
+
+    def test_swap_drift_between_samples_stops_before_any_swapoff(self):
+        for change in ('activate', 'deactivate', 'replace'):
+            with self.subTest(change=change):
+                self.run_shell(f'CHANGE={change}\n' + r'''
+printf '/dev/mock\n' > active
+SIZE_BYTES=1048576
+if [[ $CHANGE != activate ]]; then
+    printf 'old' > "$SWAP_FILE"
+    printf '%s\n' "$SWAP_FILE" >> active
+fi
+eval "$(declare -f swapon | sed '1s/swapon/mock_swapon/')"
+swapon() {
+    if [[ $1 == --show=NAME,PRIO ]]; then
+        printf '/dev/mock\n' > active
+        if [[ $CHANGE != deactivate ]]; then
+            printf 'external' > new
+            mv new "$SWAP_FILE"
+            printf '%s\n' "$SWAP_FILE" >> active
+        fi
+        cp active sampled
+    fi
+    mock_swapon "$@"
+}
+swapoff() { exit 87; }
+if configure_swap; then exit 80; fi
+cmp sampled active
+[[ $(<fstab) == '# original fstab' && -z $(compgen -G "$SWAP_FILE.new.*") ]]
+if [[ $CHANGE == deactivate ]]; then [[ $(<"$SWAP_FILE") == old ]]; else [[ $(<"$SWAP_FILE") == external ]]; fi
+''')
+
+    def test_replacement_preserves_file_created_during_swapoff(self):
+        self.run_shell(r"""
+printf '/dev/mock\n' > active
+SIZE_BYTES=536866816
+cp fstab expected
+swapoff() {
+    : > active
+    printf 'external' > "$SWAP_FILE"
+}
+if configure_swap; then exit 80; fi
+[[ $(<"$SWAP_FILE") = external && $(<active) = /dev/mock ]]
+cmp expected fstab
+[[ -z $(compgen -G "$SWAP_FILE.new.*") ]]
+""")
+
+    def test_replacement_does_not_reactivate_a_substituted_file(self):
+        for status in (0, 1):
+            with self.subTest(status=status):
+                result = self.run_shell(f'STATUS={status}\n' + r"""
+printf 'old' > "$SWAP_FILE"
+printf '%s\n' "$SWAP_FILE" > active
+SIZE_BYTES=536866816
+swapoff() {
+    : > active
+    mv "$1" moved
+    printf 'external' > "$1"
+    return "$STATUS"
+}
+if configure_swap; then exit 80; fi
+[[ $(<"$SWAP_FILE") = external && $(<moved) = old && ! -s active ]]
+""")
+                self.assertIn('恢复不完整', result.stdout)
+
+    def test_activation_failure_does_not_unlink_an_external_file(self):
+        result = self.run_shell(r"""
+printf 'old' > "$SWAP_FILE"
+printf '%s\n' "$SWAP_FILE" > active
+SIZE_BYTES=536866816
+eval "$(declare -f swapon | sed '1s/swapon/mock_swapon/')"
+swapon() {
+    if [[ $1 != "$SWAP_FILE" ]]; then mock_swapon "$@"; return; fi
+    mv "$1" moved
+    printf 'external' > "$1"
+    printf '%s\n' "$1" > active
+    return 1
+}
+if configure_swap; then exit 80; fi
+[[ $(<"$SWAP_FILE") = external && $(<active) = "$SWAP_FILE" ]]
+grep -Fx old "$SWAP_FILE".old.*
+""")
+        self.assertIn('恢复不完整', result.stdout)
 
     def test_replacement_preserves_external_fstab_change(self):
         for change in ('append', 'repoint', 'chmod'):
