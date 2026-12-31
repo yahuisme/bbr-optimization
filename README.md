@@ -1,6 +1,6 @@
 # VPS BBR 一键网络优化脚本
 
-版本：`v26.12.29`
+版本：`v26.12.31`
 
 按内存大小调整 Swap 和 TCP 参数，内核支持时启用 BBR。适用于 Linux VPS，需 **root** 权限、Bash 和 `curl`。
 

@@ -3,11 +3,11 @@
 # ==============================================================================
 # Linux TCP/IP & BBR 智能优化脚本
 #
-# 版本: v26.12.29
+# 版本: v26.12.31
 # ==============================================================================
 
 # --- 脚本版本号定义 ---
-SCRIPT_VERSION="v26.12.29"
+SCRIPT_VERSION="v26.12.31"
 
 set -Eeuo pipefail
 
@@ -231,6 +231,7 @@ stage_sysctl_takeover() {
         real=${inputs[index]}
         backup=$(mktemp "${real}.network-backup.XXXXXX") || return 1
         takeover_backups+=("$backup")
+        takeover_before[${#takeover_files[@]}]=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$real") || return 1
         cp -p -- "$real" "$backup" || return 1
         output=$(mktemp "${CONF_FILE%/*}/${real##*/}.network-stage.XXXXXX") || return 1
         takeover_outputs+=("$output")
@@ -290,14 +291,15 @@ configure_swap() {
     fi
 
     # 计算当前总 Swap（含分区与 swapfile）
-    local total_bytes=0 current_total_mb size_bytes swap_line swap_sizes managed_active=false
+    local total_bytes=0 current_total_mb size_bytes swap_name swap_sizes managed_active=false
+    local -A sampled=()
     swap_sizes=$(swapon --show=NAME,SIZE --bytes --noheadings --raw) || return 1
-    while IFS= read -r swap_line; do
-        [[ -n "$swap_line" ]] || continue
-        size_bytes=${swap_line##* }
+    while read -r swap_name size_bytes; do
+        [[ -n $swap_name ]] || continue
+        sampled["$swap_name"]=1
         [[ "$size_bytes" =~ ^[0-9]+$ ]] || { error "无法读取有效的 Swap 容量，未修改。"; return 1; }
         total_bytes=$((total_bytes + 10#$size_bytes))
-        if [[ "${swap_line% *}" = "$SWAP_FILE" ]]; then managed_active=true; fi
+        if [[ $swap_name == "$SWAP_FILE" ]]; then managed_active=true; fi
     done <<< "$swap_sizes"
     current_total_mb=$(((total_bytes + 524288) / 1048576))
 
@@ -331,7 +333,7 @@ configure_swap() {
         warning "${SWAP_FILE} 已存在但未启用，为避免覆盖用户文件，跳过创建。"
         return
     fi
-    local new_swap="" old_swap="" fstab_real fstab_copy="" fstab_staged="" fstab_before fstab_now
+    local new_swap="" old_swap="" fstab_real fstab_copy="" fstab_staged="" fstab_before fstab_now fstab_expected
     local active_list raw_name active_swap failed=0 installed=false swap_before="" new_swap_id
     if [[ $managed_active = true ]]; then
         [[ -f $SWAP_FILE && ! -L $SWAP_FILE ]] || return 1
@@ -339,6 +341,10 @@ configure_swap() {
     fi
     local priority options entry_source entry_type entry_options option fstab_entries find_rc=0
     local -A swap_options=()
+    # Rename changes ctime. Pin the staged inode, metadata and independent bytes.
+    swap_fstab_stamp() {
+        [[ -f $1 && ! -L $1 ]] && stat -c '%d:%i:%f:%u:%g:%y' -- "$1" && sha256sum < "$1"
+    }
     local signal_rc=0 saved_signals
     saved_signals=$(trap -p INT TERM)
     # Defer recovery until the current command's outcome has been recorded.
@@ -386,7 +392,6 @@ prepare_swap() {
         return 1
     fi
     # Resolve fstab UUID/LABEL aliases without activating any inactive entries.
-    local active_now=false
     fstab_entries=$(findmnt --fstab --tab-file "$fstab_copy" --evaluate --noheadings --raw --output SOURCE,FSTYPE,OPTIONS) || find_rc=$?
     if [[ "$find_rc" -gt 1 || ( "$find_rc" -ne 0 && -n "$fstab_entries" ) ]]; then
         return 1
@@ -394,7 +399,10 @@ prepare_swap() {
     while read -r raw_name priority; do
         [[ -n "$raw_name" ]] || continue
         [[ "$priority" =~ ^-?[0-9]+$ ]] || return 1
-        if [[ $raw_name == "$SWAP_FILE" ]]; then active_now=true; fi
+        if [[ ! ${sampled["$raw_name"]+yes} ]]; then
+            error "Swap 活动列表已变更，未停用任何 Swap"
+            return 1
+        fi
         options=""
         while read -r entry_source entry_type entry_options; do
             [[ "$entry_source" = "$raw_name" && "$entry_type" = swap ]] || continue
@@ -408,8 +416,9 @@ prepare_swap() {
         done <<< "$fstab_entries"
         swap_options["$raw_name"]=$options
     done <<< "$active_list"
+    fstab_expected=$(swap_fstab_stamp "$fstab_staged") || return 1
     # Reject drift before stopping even the first partition.
-    if [[ $managed_active != "$active_now" || -L $SWAP_FILE ]] ||
+    if [[ ${#sampled[@]} -ne ${#swap_options[@]} || -L $SWAP_FILE ]] ||
        [[ -z $swap_before && -e $SWAP_FILE ]] ||
        [[ -n $swap_before && $(stat -c '%d:%i %f:%s:%z' -- "$SWAP_FILE") != "$swap_before" ]]; then
         error "Swap 活动状态或文件已变更，未停用任何 Swap。"
@@ -502,8 +511,12 @@ apply_swap() {
         fi
         [[ "$swap_path_safe" = true ]] || recovery_failed=true
         # A completed rename may have returned nonzero due to interruption.
+        local current
         if [[ ! -e "$fstab_staged" ]] &&
-           ! { cp -p -- "$fstab_copy" "$fstab_staged" && mv -fT -- "$fstab_staged" "$fstab_real"; }; then
+           ! { cp -p -- "$fstab_copy" "$fstab_staged" &&
+               current=$(realpath -e -- /etc/fstab) && [[ $current == "$fstab_real" ]] &&
+               current=$(swap_fstab_stamp "$fstab_real") && [[ $current == "$fstab_expected" ]] &&
+               mv -fT -- "$fstab_staged" "$fstab_real"; }; then
             error "fstab 恢复失败，保留：$fstab_copy"
             recovery_failed=true
         fi
@@ -716,7 +729,7 @@ configure_network() {
     local config_real config_before="" config_now i pending=""
     local -a written=() identities=() originals=() expected=()
     local -A verified=()
-    local -a runtime=() takeover_files=() takeover_outputs=() takeover_backups=()
+    local -a runtime=() takeover_files=() takeover_outputs=() takeover_backups=() takeover_before=()
     if [[ -L "$CONF_FILE" && ! -f "$CONF_FILE" ]]; then
         error "配置符号链接未指向普通文件，未修改：$CONF_FILE"
         return 1
@@ -794,7 +807,7 @@ configure_network() {
             cmp -s -- "${expected[$1]}" "$path"
     }
     publish_config() {
-        local path=$1 source=$2 original=$3 replace=-nT id status=0
+        local path=$1 source=$2 original=$3 replace=-nT id status=0 now
         pending=$(mktemp "${path}.publish.XXXXXX") || return 1
         cat -- "$source" > "$pending" || return 1
         if [[ -n $original ]]; then
@@ -802,7 +815,8 @@ configure_network() {
             replace=-fT
         fi
         id=$(stat -c '%d:%i:%f:%u:%g:%y' -- "$pending") || return 1
-        if [[ -n $original ]] && { [[ -L $path || ! -f $path ]] || ! cmp -s -- "$original" "$path"; }; then
+        if [[ -n $original ]] && { ! now=$(stat -c '%d:%i:%f:%u:%g:%s:%z' -- "$path") ||
+            [[ $now != "$4" || -L $path || ! -f $path ]] || ! cmp -s -- "$original" "$path"; }; then
             error "配置已变更或无法读取，未覆盖：$path"
             return 1
         fi
@@ -819,12 +833,13 @@ configure_network() {
         error "配置已变更或无法读取，未覆盖：$CONF_FILE"
         rc=1
     elif [[ "$config_changed" = true ]]; then
-        publish_config "$config_real" "$staged" "$previous" || rc=1
+        publish_config "$config_real" "$staged" "$previous" "$config_before" || rc=1
     fi
     if [[ "$rc" -eq 0 ]]; then
         for ((i=0; i<${#takeover_files[@]}; i++)); do
             [[ "$rc" -eq 0 ]] || break
-            publish_config "${takeover_files[i]}" "${takeover_outputs[i]}" "${takeover_backups[i]}" || rc=1
+            publish_config "${takeover_files[i]}" "${takeover_outputs[i]}" "${takeover_backups[i]}" \
+                "${takeover_before[i]}" || rc=1
         done
         for i in "${!written[@]}"; do
             network_matches "$i" || { rc=1; break; }

@@ -367,6 +367,20 @@ configure_swap
 ! compgen -G "$SWAP_FILE.new.*"
 ''')
 
+    def test_swap_changed_partition_set_stops_before_swapoff(self):
+        self.run_shell(r"""
+printf '/dev/new\n' > active
+eval "$(declare -f swapon | sed '1s/swapon/mock_swapon/')"
+swapon() {
+    if [[ $1 == --show=NAME,SIZE ]]; then printf '/dev/old 1048576\n'; return; fi
+    if [[ $1 == --show=NAME,PRIO ]]; then touch sampled; fi
+    mock_swapon "$@"
+}
+swapoff() { printf 'unexpected swapoff: %s\n' "$*" >&2; exit 87; }
+if configure_swap; then exit 80; fi
+[[ -e sampled && $(<active) == /dev/new && ! -e $SWAP_FILE ]]
+""")
+
     def test_swap_drift_between_samples_stops_before_any_swapoff(self):
         for change in ('activate', 'deactivate', 'replace'):
             with self.subTest(change=change):
@@ -448,6 +462,33 @@ if configure_swap; then exit 80; fi
 grep -Fx old "$SWAP_FILE".old.*
 """)
         self.assertIn('恢复不完整', result.stdout)
+
+    def test_rollback_preserves_fstab_changed_after_publish(self):
+        for change in ('edited', 'replaced', 'chmod'):
+            with self.subTest(change=change):
+                result = self.run_shell(f'CHANGE={change}\n' + r"""
+printf '/dev/mock\n' > active
+SIZE_BYTES=536866816
+chmod 644 fstab
+cp fstab expected
+mv() {
+    command mv "$@" || return 1
+    [[ ${@: -1} == "$PWD/fstab" && ! -e external ]] || return 0
+    case $CHANGE in
+        edited) cp -p fstab stamp; sed 's/original/external/' stamp > fstab; touch -r stamp fstab ;;
+        replaced) cp -p fstab other; command mv other fstab ;;
+        chmod) chmod 600 fstab ;;
+    esac
+    ln fstab external
+    kill -TERM "$BASHPID"
+    return 143
+}
+if configure_swap; then exit 80; else [[ $? == 143 ]]; fi
+[[ -f external && $(<active) == /dev/mock && ! -e $SWAP_FILE ]]
+[[ fstab -ef external ]] || { printf 'overwrote external fstab\n' >&2; exit 81; }
+cmp expected fstab.network.*
+""")
+                self.assertIn('恢复不完整', result.stdout)
 
     def test_replacement_preserves_external_fstab_change(self):
         for change in ('append', 'repoint', 'chmod'):

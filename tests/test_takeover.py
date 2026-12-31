@@ -250,6 +250,25 @@ else
 fi
 """)
 
+    def test_concurrent_metadata_or_identity_change_blocks_takeover(self):
+        for change in ('chmod', 'replace'):
+            with self.subTest(change=change):
+                self.run_shell(f'CHANGE={change}\n' + r"""
+printf 'vm.swappiness=99\n' > "$SYSCTL_MAIN"
+chmod 644 "$SYSCTL_MAIN"
+mktemp() {
+    if [[ $1 == *.runtime.* ]]; then
+        if [[ $CHANGE == chmod ]]; then chmod 600 "$SYSCTL_MAIN"
+        else cp -p "$SYSCTL_MAIN" other; mv other "$SYSCTL_MAIN"; fi
+        ln "$SYSCTL_MAIN" external
+    fi
+    command mktemp "$@"
+}
+if configure_network; then echo 'overwrote concurrent change' >&2; exit 80; fi
+[[ ! -e loaded && ! -e $CONF_FILE && $SYSCTL_MAIN -ef external ]]
+[[ $(<"$SYSCTL_MAIN") == vm.swappiness=99 && $(<vm.swappiness) == 60 ]]
+""")
+
     def test_rollback_preserves_post_publish_conflicts(self):
         for change in ('new', 'edit', 'replace', 'link'):
             with self.subTest(change=change):
